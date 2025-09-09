@@ -1,49 +1,43 @@
-import Fastify from 'fastify'
-import cors from '@fastify/cors'
-import helmet from '@fastify/helmet'
+// Optimized Fastify server
+import 'dotenv/config';
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import helmet from '@fastify/helmet';
+import { config } from './config/index.js';
+import { AgentOrchestrator } from './agents/index.js';
+import { healthRoutes } from './routes/health.js';
+import { agentRoutes } from './routes/agents.js';
+import { geminiRoutes } from './routes/gemini.js';
+import { handleError } from './utils/error.js';
 
-const app = Fastify({ logger: { level: 'info' } })
+const app = Fastify({ logger: { level: config.server.logLevel } });
 
-await app.register(cors, { origin: true, credentials: true })
-await app.register(helmet)
+// Initialize services
+const agentOrchestrator = new AgentOrchestrator();
 
-// Health endpoints
-app.get('/healthz', async () => ({ status: 'ok' }))
-app.get('/readyz', async () => ({ ready: true }))
+// Register plugins
+await app.register(cors, config.cors);
+await app.register(helmet);
 
-// RFC7807 error utility
-function problem(status, title, detail, instance) {
-  return {
-    type: 'about:blank',
-    title,
-    status,
-    detail,
-    instance,
-  }
-}
+// Register services
+app.decorate('agentOrchestrator', agentOrchestrator);
+
+// Register routes
+await app.register(healthRoutes);
+await app.register(agentRoutes);
+await app.register(geminiRoutes);
 
 // Global error handler
-app.setErrorHandler((err, req, reply) => {
-  const status = err.statusCode || 500
-  const title = status >= 500 ? 'Internal Server Error' : 'Bad Request'
-  const detail = process.env.NODE_ENV === 'production' && status === 500 ? undefined : err.message
-  req.log.error({ err }, 'request error')
-  reply
-    .code(status)
-    .type('application/problem+json')
-    .send(problem(status, title, detail, req.url))
-})
+app.setErrorHandler(handleError);
 
-// Basic API route
-app.get('/api/v1/ping', async () => ({ pong: true }))
-
-const port = process.env.PORT ? Number(process.env.PORT) : 4000
-const host = process.env.HOST || '127.0.0.1'
-
+// Start server
 try {
-  await app.listen({ port, host })
-  app.log.info(`api listening on http://${host}:${port}`)
+	await app.listen({ 
+		port: config.server.port, 
+		host: config.server.host 
+	});
+	app.log.info(`API listening on http://${config.server.host}:${config.server.port}`);
 } catch (err) {
-  app.log.error(err)
-  process.exit(1)
+	app.log.error(err);
+	process.exit(1);
 }
