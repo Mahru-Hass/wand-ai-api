@@ -1,8 +1,9 @@
-// Optimized Fastify server
+// Fastify server with WebSocket support
 import 'dotenv/config';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
+import websocket from '@fastify/websocket';
 import { config } from './config/index.js';
 import { AgentOrchestrator } from './agents/index.js';
 import { healthRoutes } from './routes/health.js';
@@ -18,6 +19,7 @@ const agentOrchestrator = new AgentOrchestrator();
 // Register plugins
 await app.register(cors, config.cors);
 await app.register(helmet);
+await app.register(websocket);
 
 // Register services
 app.decorate('agentOrchestrator', agentOrchestrator);

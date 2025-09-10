@@ -1,50 +1,137 @@
-// Agent processing routes
+// Event-driven agent routes with WebSocket support
 import { successResponse, errorResponse } from '../utils/response.js';
 import { geminiService } from '../services/gemini.js';
+import { EventEmitter } from 'events';
 
 export async function agentRoutes(fastify) {
-	fastify.post('/api/v1/process-request', async (request, reply) => {
-		try {
-			const { request: businessRequest } = request.body;
+	// Initialize event bus
+	fastify.eventBus = new EventEmitter();
 
-			if (!businessRequest) {
-				return reply.code(400).send(errorResponse('Business request is required'));
+	// WebSocket connection for real-time updates
+	fastify.get('/ws', { websocket: true }, (connection, req) => {
+		// Send connection confirmation
+		connection.send(JSON.stringify({
+			status: 'connected',
+			message: 'WebSocket connected successfully',
+			timestamp: new Date().toISOString()
+		}));
+
+		const requestId = `req_${Date.now()}`;
+
+		// Listen to all agent events
+		const eventHandlers = {
+			'planning.complete': (data) => {
+				connection.send(JSON.stringify({
+					requestId: data.requestId,
+					status: 'planning_complete',
+					selectedAgents: data.selectedAgents,
+					timestamp: data.timestamp
+				}));
+			},
+			'agent.started': (data) => {
+				connection.send(JSON.stringify({
+					requestId: data.requestId,
+					agent: data.agent,
+					status: 'started',
+					timestamp: data.timestamp
+				}));
+			},
+			'agent.completed': (data) => {
+				connection.send(JSON.stringify({
+					requestId: data.requestId,
+					agent: data.agent,
+					status: 'completed',
+					result: data.result,
+					timestamp: data.timestamp
+				}));
+			},
+			'agents.all_completed': (data) => {
+				connection.send(JSON.stringify({
+					requestId: data.requestId,
+					status: 'all_completed',
+					results: data.results,
+					totalTime: data.totalTime,
+					timestamp: data.timestamp
+				}));
+			},
+			'gemini.complete': (data) => {
+				connection.send(JSON.stringify({
+					requestId: data.requestId,
+					status: 'gemini_complete',
+					geminiSynthesis: data.geminiSynthesis,
+					timestamp: data.timestamp
+				}));
 			}
+		};
 
-			fastify.log.info({ businessRequest }, 'Processing business request');
+		// Register event listeners
+		Object.entries(eventHandlers).forEach(([event, handler]) => {
+			fastify.eventBus.on(event, handler);
+		});
 
-			// Process with agents
-			const agentResult = await fastify.agentOrchestrator.processRequest(businessRequest);
-
-			if (agentResult.data.status === 'failed') {
-				return reply.code(500).send(errorResponse('Agent processing failed', agentResult.data.error));
-			}
-
-			// Generate Gemini synthesis
-			let finalText = "Mock synthesis: Agent processing completed successfully.";
-
+		// Handle incoming messages
+		connection.on('message', async (message) => {
 			try {
-				const geminiPrompt = `Provide a clear, and satisfactory, explanatory answer for "${businessRequest}"`;
+				const parsedMessage = JSON.parse(message);
+				const { request: businessRequest } = parsedMessage;
 
-				finalText = await geminiService.generateContent(geminiPrompt);
-			} catch (geminiError) {
-				fastify.log.warn({ geminiError: geminiError.message }, 'Gemini API failed, using mock synthesis');
-				finalText = `I apologize, but I'm unable to provide a complete answer to "${businessRequest}" at this time. The agents have processed your request, but additional information is needed for a comprehensive response.`;
+				if (!businessRequest || typeof businessRequest !== 'string') {
+					connection.send(JSON.stringify({
+						error: 'Business request is required and must be a string'
+					}));
+					return;
+				}
+
+				// Process with agents (emits events)
+				const agentResult = await fastify.agentOrchestrator.processRequest(businessRequest, fastify);
+
+				// Generate Gemini synthesis with individual agent results
+				let finalText = "Mock synthesis: Agent processing completed successfully.";
+				let individualResults = {};
+
+				try {
+					// Create individual agent responses
+					agentResult.data.results.forEach(result => {
+						individualResults[result.agent] = result.result;
+					});
+
+					// Generate comprehensive Gemini response
+					const geminiPrompt = `Answer this business request: "${businessRequest}"
+
+Based on these expert analyses:
+${Object.entries(individualResults).map(([agent, result]) => `${agent}: ${result}`).join('\n\n')}
+
+Provide a direct, actionable answer that addresses the request.`;
+
+					finalText = await geminiService.generateContent(geminiPrompt);
+				} catch (geminiError) {
+					finalText = `I apologize, but I'm unable to provide a complete answer to "${businessRequest}" at this time.`;
+				}
+
+				// Emit Gemini complete event with individual results
+				fastify.eventBus.emit('gemini.complete', {
+					requestId: agentResult.data.requestId,
+					geminiSynthesis: {
+						text: finalText,
+						model: process.env.GEMINI_MODEL,
+						individualResults: individualResults
+					},
+					timestamp: new Date().toISOString()
+				});
+
+			} catch (error) {
+				connection.send(JSON.stringify({
+					error: 'Failed to process request',
+					message: error.message
+				}));
 			}
+		});
 
-			return reply.send(successResponse({
-				originalRequest: businessRequest,
-				agentResults: agentResult.data,
-				geminiSynthesis: {
-					text: finalText,
-					model: process.env.GEMINI_MODEL
-				},
-				totalProcessingTime: agentResult.data.totalTime,
-				timestamp: new Date().toISOString()
-			}));
-		} catch (error) {
-			fastify.log.error({ error }, 'Request processing error');
-			return reply.code(500).send(errorResponse('Failed to process request'));
-		}
+		// Clean up event listeners on disconnect
+		connection.on('close', () => {
+			Object.keys(eventHandlers).forEach(event => {
+				fastify.eventBus.removeAllListeners(event);
+			});
+		});
 	});
 }
